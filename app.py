@@ -54,25 +54,28 @@ st.markdown("""
 # 2. CARGA DE DATOS DESDE GOOGLE DRIVE
 @st.cache_data(ttl=3600)
 def load_data():
-    # ID de tu archivo extraído del enlace que me pasaste
     FILE_ID = "1MFMsRFLCd2w-SSv0MB7jBbuGXrFtal9r"
     url = f"https://drive.google.com/uc?export=download&id={FILE_ID}"
     
-    # Pandas lee el Excel descargándolo directo desde la nube a la memoria
     dfs = pd.read_excel(url, sheet_name=None)
     
-    # Obtenemos las hojas, o un DataFrame vacío si no existen
     compras = dfs.get('Compras', pd.DataFrame())
     ventas = dfs.get('Ventas', pd.DataFrame())
     ganancias = dfs.get('Ganancias_Realizadas', pd.DataFrame())
     precios = dfs.get('Precios_OK', pd.DataFrame())
     
-    # Cálculos iniciales
+    # Limpieza de espacios en nombres de activos
+    for df in [compras, ventas, ganancias, precios]:
+        if not df.empty and 'Activo' in df.columns:
+            df['Activo'] = df['Activo'].fillna('').astype(str).str.strip()
+            
     if not compras.empty and 'Cantidad' in compras.columns and 'PrecioCompra' in compras.columns:
         compras['MontoInvertido'] = compras['Cantidad'] * compras['PrecioCompra']
     
     if not compras.empty and 'Fondo' in compras.columns:
         compras['Fondo'] = compras['Fondo'].fillna('').astype(str).str.strip().str.lower()
+    if not compras.empty and 'TipoActivo' in compras.columns:
+        compras['TipoActivo'] = compras['TipoActivo'].fillna('').astype(str).str.strip().str.lower()
     if not ventas.empty and 'Fondo' in ventas.columns:
         ventas['Fondo'] = ventas['Fondo'].fillna('').astype(str).str.strip().str.lower()
     if not ganancias.empty and 'Fondo' in ganancias.columns:
@@ -172,7 +175,6 @@ def obtener_datos_yfinance(ticker):
         df_yf = yf.download(t, period="90d", progress=False)
         if df_yf.empty or len(df_yf) < 30: return None, "⚪ Mantener"
         
-        # Eliminamos el multi-index que trae yfinance a veces
         if isinstance(df_yf.columns, pd.MultiIndex):
             df_yf.columns = df_yf.columns.droplevel(1)
             
@@ -187,7 +189,6 @@ def obtener_datos_yfinance(ticker):
         df_yf['Supertrend'] = calcular_supertrend(df_yf)
         
         rsi_actual = df_yf['RSI'].iloc[-1]
-        rsi_previo = df_yf['RSI'].iloc[-2]
         macd_actual = df_yf['MACD'].iloc[-1]
         signal_actual = df_yf['Signal'].iloc[-1]
         macd_previo = df_yf['MACD'].iloc[-2]
@@ -218,11 +219,10 @@ def obtener_datos_yfinance(ticker):
         elif st_actual == 1 and precio_actual < ema20:
             senal = "🟡 DIP Leve (Acumular)"
         elif rsi_actual < 30:
-             senal = "🟢 Compra por Sobrevendido"
+            senal = "🟢 Compra por Sobrevendido"
 
         return precio_actual, senal
-    except Exception as e:
-        # st.write(f"Error en {ticker}: {e}") # Descomentar para debug
+    except Exception:
         return None, "⚪ Mantener"
 
 # 3. CABECERA
@@ -235,14 +235,44 @@ with col_refresh:
         st.cache_data.clear()
         st.rerun()
 with col_filter:
-    filtro_tipo = st.selectbox("Filtro por Activo:", ["Todos", "Cripto", "Cedears"])
+    filtro_tipo = st.selectbox("Filtro por Activo:", ["Todos", "Cripto", "Cedears", "Renta Fija"])
 
 # 4. TABS
 tab_personal, tab_consolidado, tab_retiro = st.tabs(["Cartera Personal", "Consolidado Total", "Fondo de Retiro"])
 
-def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, titulo_vista):
+def filtrar_por_tipo(df_compras, df_ventas, df_ganancias, tipo_seleccionado):
+    if tipo_seleccionado == "Todos" or df_compras.empty:
+        return df_compras, df_ventas, df_ganancias
+
+    mapa_tipos = {
+        "Cripto": "cripto",
+        "Cedears": "cedear",
+        "Renta Fija": "renta fija"
+    }
+    tipo_objetivo = mapa_tipos.get(tipo_seleccionado, "").lower()
+
+    if 'TipoActivo' in df_compras.columns:
+        c_filt = df_compras[df_compras['TipoActivo'] == tipo_objetivo].copy()
+    else:
+        # Plan B por si en algún momento falta la columna TipoActivo
+        if tipo_objetivo == "cripto":
+            c_filt = df_compras[df_compras['Activo'].str.contains('-USD', case=False, na=False)].copy()
+        elif tipo_objetivo == "cedear":
+            c_filt = df_compras[~df_compras['Activo'].str.contains('-USD', case=False, na=False)].copy()
+        else:
+            c_filt = df_compras[df_compras['Activo'].str.contains('USDT', case=False, na=False)].copy()
+
+    activos_validos = c_filt['Activo'].unique()
+    v_filt = df_ventas[df_ventas['Activo'].isin(activos_validos)].copy() if not df_ventas.empty else df_ventas
+    g_filt = df_ganancias[df_ganancias['Activo'].isin(activos_validos)].copy() if not df_ganancias.empty else df_ganancias
+
+    return c_filt, v_filt, g_filt
+
+def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, titulo_vista, tipo_seleccionado="Todos"):
+    df_compras, df_ventas, df_ganancias = filtrar_por_tipo(df_compras, df_ventas, df_ganancias, tipo_seleccionado)
+
     if df_compras.empty:
-        st.warning("No hay datos para esta vista.")
+        st.warning(f"No hay datos para esta vista con el filtro '{tipo_seleccionado}'.")
         return
 
     agrup_compras = df_compras.groupby('Activo').agg({'Cantidad': 'sum', 'MontoInvertido': 'sum'}).reset_index()
@@ -259,13 +289,17 @@ def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, tit
     cartera['CantidadActual'] = cartera['Cantidad'] - cartera['CantidadVendida']
     cartera = cartera[cartera['CantidadActual'] > 0.0001].copy()
 
+    if cartera.empty:
+        st.warning("No tenés posiciones activas en esta categoría.")
+        return
+
     cartera['PPC'] = cartera['MontoInvertido'] / cartera['Cantidad']
 
     # Unimos con los precios del Excel como "Plan B"
     cartera = pd.merge(cartera, df_precios, on='Activo', how='left')
     cartera.rename(columns={'PrecioActual': 'PrecioExcel'}, inplace=True)
 
-    # OBTENER PRECIOS EN VIVO DE YFINANCE Y SEÑALES DEL ARBOL DE DECISIÓN
+    # OBTENER PRECIOS EN VIVO DE YFINANCE Y SEÑALES DEL ÁRBOL DE DECISIÓN
     resultados_yf = cartera['Activo'].apply(obtener_datos_yfinance)
     cartera['PrecioYF'] = [res[0] for res in resultados_yf]
     cartera['Señal'] = [res[1] for res in resultados_yf]
@@ -388,7 +422,7 @@ def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, tit
                     <th onclick="sortTable(1)">Activo ↕</th>
                     <th onclick="sortTable(2)">PPC ↕</th>
                     <th onclick="sortTable(3)">Precio Actual ↕</th>
-                    <th onclick="sortTable(4)">Cant. ↕</th>
+                    <th onclick="sortTable(4)">Valor Act. ↕</th>
                     <th onclick="sortTable(5)">Rendimiento ↕</th>
                     <th onclick="sortTable(6)">Ganancia (USD) ↕</th>
                     <th onclick="sortTable(7)">Señal Técnica ↕</th>
@@ -414,7 +448,6 @@ def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, tit
             signo_g = '+' if pd.notna(ganancia_usd) and ganancia_usd >= 0 else ''
             
             senal = row['Señal']
-            # Asignación de colores para las nuevas señales
             if '🟢' in senal:
                 color_senal = '#00E676'
             elif '🔴' in senal:
@@ -428,9 +461,9 @@ def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, tit
             <tr class="row-hover">
                 <td><img src='{logo}' class='logo-img'></td>
                 <td><strong>{row['Activo']}</strong></td>
-                <td>$ {row['PPC']:,.2f}</td>
-                <td>$ {row['PrecioActual']:,.2f}</td>
-                <td>{row['CantidadActual']:,.4f}</td>
+                <td data-value="{row['PPC']}">$ {row['PPC']:,.2f}</td>
+                <td data-value="{row['PrecioActual']}">$ {row['PrecioActual']:,.2f}</td>
+                <td data-value="{row['ValorActual']}">$ {row['ValorActual']:,.2f}</td>
                 <td style='color: {color_r}; font-weight:bold;' data-value="{rend}">{signo_r}{rend:,.2f}%</td>
                 <td style='color: {color_g}; font-weight:bold;' data-value="{ganancia_usd}">{signo_g}$ {ganancia_usd:,.2f}</td>
                 <td style='color: {color_senal}; font-weight:bold;'>{senal}</td>
@@ -474,8 +507,8 @@ def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, tit
           x = rows[i].getElementsByTagName("TD")[n];
           y = rows[i + 1].getElementsByTagName("TD")[n];
           
-          var valX = x.getAttribute("data-value") !== null ? parseFloat(x.getAttribute("data-value")) : x.innerText.toLowerCase().replace('$', '').replace('%', '').replace(',', '');
-          var valY = y.getAttribute("data-value") !== null ? parseFloat(y.getAttribute("data-value")) : y.innerText.toLowerCase().replace('$', '').replace('%', '').replace(',', '');
+          var valX = x.getAttribute("data-value") !== null ? parseFloat(x.getAttribute("data-value")) : x.innerText.toLowerCase().replace('$', '').replace('%', '').replace(/,/g, '');
+          var valY = y.getAttribute("data-value") !== null ? parseFloat(y.getAttribute("data-value")) : y.innerText.toLowerCase().replace('$', '').replace('%', '').replace(/,/g, '');
           
           if (!isNaN(valX) && !isNaN(valY)) { valX = parseFloat(valX); valY = parseFloat(valY); }
           
@@ -504,17 +537,17 @@ def generar_vista_portfolio(df_compras, df_ventas, df_ganancias, df_precios, tit
 
     st.markdown("---")
     
-    if st.button(f"✨ Consultar Asistente IA ({titulo_vista})", key=f"btn_ia_{titulo_vista}"):
+    if st.button(f"✨ Consultar Asistente IA ({titulo_vista} - {tipo_seleccionado})", key=f"btn_ia_{titulo_vista}_{tipo_seleccionado}"):
         if not HAS_GENAI:
             st.error("Falta la librería. Ejecutá en tu terminal: pip install google-generativeai")
-        elif MI_API_KEY == "PEGA_TU_API_KEY_ACA":
-            st.warning("Por favor, poné tu API Key real en la línea 17 del código de Python y guardá los cambios.")
+        elif MI_API_KEY == "":
+            st.warning("No se detectó la API Key en los Secrets de Streamlit.")
         else:
             with st.spinner("Gemini está analizando tu portfolio..."):
                 try:
                     model = genai.GenerativeModel('gemini-3.6-flash')
-                    datos_str = cartera[['Activo', 'PPC', 'PrecioActual', 'Rendimiento %', 'Señal']].to_string()
-                    prompt = f"Soy inversor en Argentina. Mi cartera:\n{datos_str}\nActúa como mi asesor. Analiza mi PPC vs Precio Actual cruzándolo con la señal técnica. ¿Dónde promediar a la baja? Sé conciso."
+                    datos_str = cartera[['Activo', 'PPC', 'PrecioActual', 'ValorActual', 'Rendimiento %', 'Señal']].to_string()
+                    prompt = f"Soy inversor en Argentina. Mi cartera ({titulo_vista} - {tipo_seleccionado}):\n{datos_str}\nActúa como mi asesor. Analiza mi PPC vs Precio Actual cruzándolo con la señal técnica. ¿Dónde promediar a la baja? Sé conciso."
                     
                     response = model.generate_content(prompt)
                     st.success("Análisis completado:")
@@ -533,13 +566,13 @@ with tab_personal:
     c_pers = compras[compras['Fondo'].str.contains('personal', case=False, na=False)]
     v_pers = ventas[ventas['Fondo'].str.contains('personal', case=False, na=False)]
     g_pers = ganancias[ganancias['Fondo'].str.contains('personal', case=False, na=False)]
-    generar_vista_portfolio(c_pers, v_pers, g_pers, precios, "Personal")
+    generar_vista_portfolio(c_pers, v_pers, g_pers, precios, "Personal", filtro_tipo)
 
 with tab_consolidado:
-    generar_vista_portfolio(compras, ventas, ganancias, precios, "Consolidado")
+    generar_vista_portfolio(compras, ventas, ganancias, precios, "Consolidado", filtro_tipo)
 
 with tab_retiro:
     c_ret = compras[compras['Fondo'].str.contains('fondo|retiro', case=False, na=False)]
     v_ret = ventas[ventas['Fondo'].str.contains('fondo|retiro', case=False, na=False)]
     g_ret = ganancias[ganancias['Fondo'].str.contains('fondo|retiro', case=False, na=False)]
-    generar_vista_portfolio(c_ret, v_ret, g_ret, precios, "Retiro")
+    generar_vista_portfolio(c_ret, v_ret, g_ret, precios, "Retiro", filtro_tipo)
